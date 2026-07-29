@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Verify version matches tag
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          source_version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          package_version = re.search(
+            r'^__version__ = "([^"]+)"$',
+            Path("src/routerview/__init__.py").read_text(),
+            re.MULTILINE,
+          ).group(1)
+          user_agent_version = re.search(
+            r'"User-Agent": "routerview/([^"]+)"',
+            Path("src/routerview/core.py").read_text(),
+          ).group(1)
+          assert tag == f"v{source_version}", (tag, source_version)
+          assert source_version == package_version == user_agent_version, (
+            source_version,
+            package_version,
+            user_agent_version,
+          )
+
+          artifact_dir = Path(os.environ["RUNNER_TEMP"]) / "routerview-release-dist"
+          assert not artifact_dir.exists(), artifact_dir
+          artifact_dir.mkdir()
+          with Path(os.environ["GITHUB_ENV"]).open("a") as env:
+            print(f"VERSION={source_version}", file=env)
+            print(f"ARTIFACT_DIR={artifact_dir}", file=env)
+            print(f"WHEEL_NAME=routerview-{source_version}-py3-none-any.whl", file=env)
+            print(f"SDIST_NAME=routerview-{source_version}.tar.gz", file=env)
+          PY
+
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: python -m unittest discover -s tests -t . -v
+      - name: Build distributions in clean directory
+        run: python -m build --outdir "$ARTIFACT_DIR"
+
+      - name: Verify exact distribution set
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          artifact_dir = Path(os.environ["ARTIFACT_DIR"])
+          expected = {os.environ["WHEEL_NAME"], os.environ["SDIST_NAME"]}
+          actual = {path.name for path in artifact_dir.iterdir()}
+          assert actual == expected, (actual, expected)
+          assert all((artifact_dir / name).is_file() for name in expected)
+          PY
+
+      - name: Check distributions
+        run: python -m twine check "$ARTIFACT_DIR/$WHEEL_NAME" "$ARTIFACT_DIR/$SDIST_NAME"
+
+      - name: Smoke test wheel
+        working-directory: ${{ runner.temp }}
+        run: |
+          test ! -e "$RUNNER_TEMP/routerview-wheel-venv"
+          python -m venv "$RUNNER_TEMP/routerview-wheel-venv"
+          "$RUNNER_TEMP/routerview-wheel-venv/bin/python" -m pip install "$ARTIFACT_DIR/$WHEEL_NAME"
+          "$RUNNER_TEMP/routerview-wheel-venv/bin/python" -m pip check
+          "$RUNNER_TEMP/routerview-wheel-venv/bin/python" -c "import os, routerview; assert routerview.__version__ == os.environ['VERSION']"
+          "$RUNNER_TEMP/routerview-wheel-venv/bin/routerview" --help
+
+      - name: Smoke test sdist
+        working-directory: ${{ runner.temp }}
+        run: |
+          test ! -e "$RUNNER_TEMP/routerview-sdist-venv"
+          python -m venv "$RUNNER_TEMP/routerview-sdist-venv"
+          "$RUNNER_TEMP/routerview-sdist-venv/bin/python" -m pip install "$ARTIFACT_DIR/$SDIST_NAME"
+          "$RUNNER_TEMP/routerview-sdist-venv/bin/python" -m pip check
+          "$RUNNER_TEMP/routerview-sdist-venv/bin/python" -c "import os, routerview; assert routerview.__version__ == os.environ['VERSION']"
+          "$RUNNER_TEMP/routerview-sdist-venv/bin/routerview" --help
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distributions
+          path: ${{ runner.temp }}/routerview-release-dist
+          if-no-files-found: error
+          retention-days: 1
+
+  pypi:
+    name: Upload release to PyPI
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      actions: read
+      id-token: write
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: distributions
+          path: validated-dist
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: validated-dist

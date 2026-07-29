@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.coverage
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.lint-tools/
+.venv/
+build/
+dist/
+routerview_state.json
+routerview_models.json
