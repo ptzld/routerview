@@ -163,6 +163,31 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(model.output_modalities_text, "T")
         self.assertAlmostEqual(float(model.cost_efficiency() or 0), 28.9143, places=3)
 
+    def test_modalities_are_rendered_in_filter_order(self) -> None:
+        model = Model.from_api(
+            record(
+                "acme/modalities",
+                input_modalities=["video", "unknown", "FILE", "text", "audio", "image", "other"],
+                output_modalities=["video", "text", "audio", "image"],
+            )
+        )
+        self.assertEqual(
+            model.input_modalities,
+            ("text", "image", "audio", "video", "file", "unknown", "other"),
+        )
+        self.assertEqual(model.input_modalities_text, "T/I/A/V/F/U/O")
+        self.assertEqual(model.output_modalities_text, "T/I/A/V")
+
+    def test_free_models_have_no_cost_efficiency(self) -> None:
+        for price in ("0", "0.000001"):
+            with self.subTest(price=price):
+                free = Model.from_api(
+                    record("acme/free", name="Acme: Free (FREE) ", prompt=price, completion=price)
+                )
+                self.assertIsNone(free.cost_efficiency())
+                self.assertIsNone(free.cost_efficiency(cost_weight=Decimal(0)))
+                self.assertIsNone(free.cost_efficiency(intelligence_weight=Decimal(0)))
+
     def test_missing_optional_fields(self) -> None:
         model = Model.from_api({"id": "acme/empty", "name": "Empty"})
         self.assertIsNone(model.context_tokens)
@@ -295,6 +320,42 @@ class FilteringTests(unittest.TestCase):
             True,
         )
         self.assertEqual([model.router_id for model in result], ["acme/strong"])
+
+    def test_free_models_do_not_match_minimum_efficiency(self) -> None:
+        free = Model.from_api(
+            record("acme/free", name="Acme: Free (free)", prompt="0", completion="0")
+        )
+        result = filter_and_sort_models(
+            [free],
+            FilterSpec(min_cost_efficiency=Decimal("0")),
+            "cost-efficiency",
+            True,
+        )
+        self.assertEqual(result, [])
+        self.assertEqual(
+            filter_and_sort_models([free], FilterSpec(), "cost-efficiency", True), [free]
+        )
+
+    def test_free_efficiency_sorts_last_in_both_directions(self) -> None:
+        for descending in (False, True):
+            with self.subTest(descending=descending):
+                result = filter_and_sort_models(
+                    self.models, FilterSpec(), "cost-efficiency", descending
+                )
+                self.assertEqual(result[-1].router_id, "acme/cheap")
+
+    def test_file_input_filters(self) -> None:
+        file_model = Model.from_api(record("acme/file", input_modalities=["text", "file"]))
+        text_model = Model.from_api(record("acme/text", input_modalities=["text"]))
+        for spec, expected in (
+            (FilterSpec(required_input_modalities=("file",)), file_model),
+            (FilterSpec(excluded_input_modalities=("file",)), text_model),
+        ):
+            with self.subTest(spec=spec):
+                self.assertEqual(
+                    filter_and_sort_models([file_model, text_model], spec, "name", False),
+                    [expected],
+                )
 
     def test_missing_sort_values_are_last(self) -> None:
         result = filter_and_sort_models(self.models, FilterSpec(), "coding", True)

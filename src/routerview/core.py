@@ -24,6 +24,7 @@ STATE_FILENAME = "routerview_state.json"
 CACHE_SCHEMA_VERSION = 0
 CACHE_TTL = timedelta(hours=2)
 MAX_JSON_RESPONSE_BYTES = 16 * 1024 * 1024
+MODALITIES = ("text", "image", "audio", "video", "file")
 
 
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -286,6 +287,8 @@ class Model:
         intelligence_weight: Decimal = Decimal(10),
         cost_weight: Decimal = Decimal(1),
     ) -> Optional[Decimal]:
+        if self.is_free:
+            return None
         total_weight = intelligence_weight + cost_weight
         if total_weight <= 0:
             return None
@@ -386,7 +389,10 @@ class Model:
             values = architecture.get(key)
             if not isinstance(values, list):
                 return ()
-            return tuple(str(value).casefold() for value in values if value)
+            normalized = tuple(str(value).casefold() for value in values if value)
+            known = tuple(modality for modality in MODALITIES if modality in normalized)
+            unknown = tuple(modality for modality in normalized if modality not in MODALITIES)
+            return known + unknown
 
         top_provider = (
             record.get("top_provider") if isinstance(record.get("top_provider"), dict) else {}
@@ -799,7 +805,7 @@ class ModelStore:
     def fetch_json(self, url: str) -> dict[str, Any]:
         headers = {
             "Accept": "application/json",
-            "User-Agent": "routerview/0.1.0",
+            "User-Agent": "routerview/1.0.0",
         }
         api_key = os.environ.get("OPENROUTER_API_KEY", "").strip() if self.use_api_key else ""
         if api_key and same_origin(url, API_URL):

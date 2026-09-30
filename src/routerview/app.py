@@ -11,10 +11,13 @@ try:
     from textual import events, on, work
     from textual.app import App, ComposeResult
     from textual.binding import Binding
-    from textual.containers import Horizontal, HorizontalScroll, Vertical
+    from textual.containers import Horizontal, Vertical
     from textual.coordinate import Coordinate
     from textual.css.query import NoMatches
+    from textual.geometry import Size
+    from textual.message import Message
     from textual.theme import BUILTIN_THEMES
+    from textual.widget import Widget
     from textual.widgets import (
         Button,
         Checkbox,
@@ -31,6 +34,7 @@ except ModuleNotFoundError as exc:
     raise
 
 from .core import (
+    MODALITIES,
     FilterError,
     FilterSpec,
     LoadResult,
@@ -49,7 +53,6 @@ from .core import (
 )
 from .paths import default_data_dir
 
-MODALITIES = ("text", "image", "audio", "video", "file")
 ROUTERVIEW_THEME = replace(
     BUILTIN_THEMES["flexoki"],
     primary="#5F5F87",
@@ -77,6 +80,76 @@ class RouterViewHeader(Header):
     def _on_click(self, event: events.Click) -> None:
         event.prevent_default()
         self.app.action_toggle_filters()
+
+
+class FilterPanel(Vertical):
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        self.call_after_refresh(self.reveal_control, event.widget)
+
+    def reveal_control(self, widget: Widget) -> None:
+        # Textual's automatic reveal uses virtual regions, which omit the
+        # absolute modality panel's offset. Use the laid-out screen regions.
+        if not self.display or not widget.has_focus:
+            return
+        viewport = self.scrollable_content_region
+        region = widget.region
+        delta = min(0, region.x - viewport.x) or max(0, region.right - viewport.right)
+        if delta:
+            self.scroll_to(x=self.scroll_x + delta, animate=False, immediate=True)
+
+
+class ModelTable(DataTable):
+    """Keep the remembered keyboard cursor separate from the visible highlight."""
+
+    minimum_virtual_width = 0
+
+    class HighlightChanged(Message):
+        """The visible model highlight may have changed."""
+
+    def validate_virtual_size(self, size: Size) -> Size:
+        # The filter controls extend past the last model column. Allow the
+        # same horizontal travel without adding a fake data column.
+        return Size(max(size.width, self.minimum_virtual_width), size.height)
+
+    @property
+    def highlighted_model_id(self) -> Optional[str]:
+        if not self.show_cursor:
+            return None
+        if self.has_focus:
+            row = self.cursor_row
+        elif self._show_hover_cursor:
+            row = self.hover_row
+        else:
+            return None
+        if 0 <= row < self.row_count:
+            return str(self.ordered_rows[row].key.value)
+        return None
+
+    def update_highlight(self) -> None:
+        # Textual paints the cursor over hover, even while unfocused. Give the
+        # remembered cursor row the hover style only when it is actually hovered.
+        self.set_class(
+            not self.has_focus and self._show_hover_cursor and self.hover_row == self.cursor_row,
+            "hovered-cursor",
+        )
+        self.post_message(self.HighlightChanged())
+
+    def _set_hover_cursor(self, active: bool) -> None:
+        super()._set_hover_cursor(active)
+        self.update_highlight()
+
+    def watch_hover_coordinate(self, old: Coordinate, value: Coordinate) -> None:
+        super().watch_hover_coordinate(old, value)
+        self.update_highlight()
+
+    def on_focus(self) -> None:
+        self.update_highlight()
+
+    def on_blur(self) -> None:
+        self.clear_hover()
+
+    def clear_hover(self) -> None:
+        self._set_hover_cursor(False)
 
 
 class RouterViewApp(App[None]):
@@ -159,7 +232,7 @@ class RouterViewApp(App[None]):
         "hide-batch": True,
         "free-only": False,
         "batch-only": False,
-        "require-benchmark": True,
+        "require-benchmark": False,
         "require-intelligence": True,
         "auto-refresh": True,
     }
@@ -195,7 +268,7 @@ class RouterViewApp(App[None]):
         padding: 0 1;
         color: $routerview-selected;
     }
-    #column-filters, #settings-options, #model-table {
+    #filters, #column-filters, #settings-options, #model-table {
         scrollbar-color: $scrollbar;
         scrollbar-color-hover: $scrollbar-hover;
         scrollbar-color-active: $scrollbar-active;
@@ -226,7 +299,9 @@ class RouterViewApp(App[None]):
     }
 
     #filters {
-        height: 5;
+        height: auto;
+        overflow-x: auto;
+        scrollbar-size-horizontal: 0;
         layers: base modalities;
         margin-top: 1;
         margin-bottom: 0;
@@ -235,6 +310,7 @@ class RouterViewApp(App[None]):
     }
 
     #column-filters {
+        min-width: 271;
         layer: base;
         height: 2;
         padding-left: 1;
@@ -326,6 +402,7 @@ class RouterViewApp(App[None]):
     }
 
     #settings-options {
+        min-width: 271;
         layer: base;
         height: 3;
         padding: 0 0 0 1;
@@ -355,18 +432,18 @@ class RouterViewApp(App[None]):
         position: absolute;
         layer: modalities;
         offset: 194 1;
-        width: 67;
-        min-width: 67;
+        width: 77;
+        min-width: 77;
         height: 4;
         background: $surface;
     }
-    .modality-placeholder { width: 67; min-width: 67; height: 2; }
+    .modality-placeholder { width: 77; min-width: 77; height: 2; }
     #column-filters .modality-placeholder {
         border-bottom: solid $surface-lighten-2;
     }
-    .modality-row { width: 67; height: 1; }
+    .modality-row { width: 77; height: 1; }
     .modality-label { width: 27; height: 1; color: $text-muted; }
-    .modality-check { width: 8; min-width: 8; }
+    .filter-check.modality-check { width: 10; min-width: 10; }
     .filter-check.modality-required.-on > .toggle--button { color: $routerview-selected; }
     .filter-check.modality-excluded.-on > .toggle--button { color: $routerview-worst; }
 
@@ -442,6 +519,7 @@ class RouterViewApp(App[None]):
     #model-table { height: 1fr; border: round $routerview-table-border; }
     #model-table:focus { border: round $routerview-table-border; }
     #model-table > .datatable--cursor { background: transparent; }
+    #model-table.hovered-cursor > .datatable--cursor { background: $surface-lighten-2; }
     #model-table:focus > .datatable--cursor { background: $accent; }
     #model-table > .datatable--hover { background: $surface-lighten-2; }
     #model-table > .datatable--header-cursor { background: $surface; color: $text; }
@@ -492,6 +570,7 @@ class RouterViewApp(App[None]):
         self.selected_model_id: Optional[str] = None
         self._models_by_id: dict[str, Model] = {}
         self._saved_defaults: Optional[dict[str, Any]] = None
+        self._syncing_horizontal_scroll = False
 
     @staticmethod
     def filter_checkbox(
@@ -508,8 +587,8 @@ class RouterViewApp(App[None]):
     def compose(self) -> ComposeResult:
         yield RouterViewHeader()
         with Vertical(id="main"):
-            with Vertical(id="filters"):
-                with HorizontalScroll(id="settings-options"):
+            with FilterPanel(id="filters"):
+                with Horizontal(id="settings-options"):
                     with Horizontal(id="formula-actions"):
                         yield Button("Refresh", id="refresh-button")
                         yield Button("Clear", id="clear-button")
@@ -546,7 +625,7 @@ class RouterViewApp(App[None]):
                             yield self.filter_checkbox(
                                 "Coding/Agentic",
                                 "require-benchmark",
-                                value=True,
+                                value=False,
                             )
                     with Vertical(id="free-options", classes="option-group"):
                         yield Static("Free Models", classes="option-group-title")
@@ -580,7 +659,7 @@ class RouterViewApp(App[None]):
                             )
                             yield Static("min", id="refresh-unit")
                     yield Static("", classes="modality-placeholder")
-                with HorizontalScroll(id="column-filters"):
+                with Horizontal(id="column-filters"):
                     with Vertical(classes="column-field provider-column"):
                         yield Label("Provider")
                         yield Input(placeholder="search", id="provider")
@@ -642,7 +721,7 @@ class RouterViewApp(App[None]):
                                     f"{direction}-{mode}-{modality}",
                                     extra_classes=f"modality-check modality-{mode}",
                                 )
-            yield DataTable(
+            yield ModelTable(
                 id="model-table",
                 zebra_stripes=True,
                 cursor_type="row",
@@ -659,11 +738,47 @@ class RouterViewApp(App[None]):
         table = self.query_one("#model-table", DataTable)
         for key, label, width in self.COLUMNS:
             table.add_column(label, key=key, width=width)
+        filters = self.query_one("#filters", FilterPanel)
+        self.watch(table, "show_vertical_scrollbar", self.align_filter_viewport)
+        self.watch(filters, "scroll_x", lambda x: self.sync_horizontal_scroll(table, x))
+        self.watch(table, "scroll_x", lambda x: self.sync_horizontal_scroll(filters, x))
         self.restore_state()
+        self.update_horizontal_extent()
         self.update_sort_headers()
         self.set_status("Loading models…")
         self.load_models()
         self.schedule_auto_refresh()
+
+    def align_filter_viewport(self) -> None:
+        table = self.query_one("#model-table", DataTable)
+        filters = self.query_one("#filters", FilterPanel)
+        filters.styles.padding = (
+            0,
+            table.styles.gutter.right + table.scrollbar_size_vertical,
+            0,
+            0,
+        )
+
+    def update_horizontal_extent(self) -> None:
+        table = self.query_one("#model-table", ModelTable)
+        filters = self.query_one("#filters", FilterPanel)
+        # Filter content is 271 cells wide with one leading cell before the
+        # first column. The table already has that cell in its left border.
+        table.minimum_virtual_width = 270 if filters.display else 0
+        table.virtual_size = Size(
+            sum(column.get_render_width(table) for column in table.columns.values()),
+            table.virtual_size.height,
+        )
+        self.sync_horizontal_scroll(filters, table.scroll_x)
+
+    def sync_horizontal_scroll(self, target: Widget, x: float) -> None:
+        if self._syncing_horizontal_scroll:
+            return
+        self._syncing_horizontal_scroll = True
+        try:
+            target.scroll_to(x=x, animate=False, immediate=True, force=True)
+        finally:
+            self._syncing_horizontal_scroll = False
 
     def restore_state(self) -> None:
         state = self.store.read_state()
@@ -962,7 +1077,14 @@ class RouterViewApp(App[None]):
             self.set_status(str(exc), error=True)
             return
         selected = filter_and_sort_models(self.models, spec, self.sort_field, self.sort_descending)
-        table = self.query_one("#model-table", DataTable)
+        table = self.query_one("#model-table", ModelTable)
+        previous_scroll_x = table.scroll_x
+        previous_selection = (
+            table.ordered_rows[table.cursor_row].key.value
+            if 0 <= table.cursor_row < table.row_count
+            else None
+        )
+        table.clear_hover()
         self.clear_model_selection()
         table.clear(columns=False)
         self._models_by_id = {model.router_id: model for model in selected}
@@ -1035,6 +1157,19 @@ class RouterViewApp(App[None]):
                 model.output_modalities_text,
                 key=model.router_id,
             )
+        if selected:
+            selected_index = next(
+                (
+                    index
+                    for index, model in enumerate(selected)
+                    if model.router_id == previous_selection
+                ),
+                0,
+            )
+            table.cursor_coordinate = Coordinate(selected_index, 0)
+        table.scroll_to(x=previous_scroll_x, animate=False, immediate=True)
+        table.update_highlight()
+        self.sync_model_selection()
         fetched = (
             self.load_result.snapshot.fetched_at.strftime("%Y-%m-%d %H:%M UTC")
             if self.load_result
@@ -1163,8 +1298,20 @@ class RouterViewApp(App[None]):
 
     @on(DataTable.RowHighlighted, "#model-table")
     def row_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if event.data_table.has_focus:
-            self.select_model(str(event.row_key.value))
+        # Read the current cursor, since rebuilding rows can queue old events.
+        self.sync_model_selection()
+
+    @on(ModelTable.HighlightChanged)
+    def sync_model_selection(self) -> None:
+        try:
+            table = self.query_one("#model-table", ModelTable)
+        except NoMatches:
+            return
+        model_id = table.highlighted_model_id
+        if model_id is None:
+            self.clear_model_selection()
+        else:
+            self.select_model(model_id)
 
     def select_model(self, model_id: str) -> None:
         model = self._models_by_id.get(model_id)
@@ -1202,12 +1349,14 @@ class RouterViewApp(App[None]):
     def action_focus_search(self) -> None:
         filters = self.query_one("#filters", Vertical)
         filters.display = True
+        self.update_horizontal_extent()
         self.query_one("#search", Input).focus()
         self.schedule_state_save()
 
     def action_toggle_filters(self) -> None:
         filters = self.query_one("#filters", Vertical)
         filters.display = not filters.display
+        self.update_horizontal_extent()
         self.schedule_state_save()
 
     def action_refresh(self) -> None:
@@ -1295,6 +1444,7 @@ class RouterViewApp(App[None]):
 
     def action_clear_focus(self) -> None:
         self.screen.set_focus(None)
+        self.query_one("#model-table", ModelTable).clear_hover()
         self.clear_model_selection()
 
     def clear_model_selection(self) -> None:

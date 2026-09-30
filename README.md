@@ -53,6 +53,9 @@ model_id = get_efficient_model(
 )
 ```
 
+Models whose names end in `(free)` display a dash for efficiency and are excluded from
+efficiency recommendations. An efficiency minimum also excludes them.
+
 Find the model with the highest intelligence score:
 
 ```python

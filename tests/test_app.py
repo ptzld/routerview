@@ -98,6 +98,8 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertEqual(refresh_table.call_count, 1)
             self.assertEqual(table.row_count, 1)
+            self.assertTrue(app.query_one("#require-intelligence", Checkbox).value)
+            self.assertFalse(app.query_one("#require-benchmark", Checkbox).value)
             self.assertEqual(app.sort_field, "cost-efficiency")
             self.assertTrue(app.sort_descending)
 
@@ -305,6 +307,7 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_restored_checkbox_conflicts_are_normalized(self) -> None:
         state = {
+            "require-benchmark": True,
             "hide-free": True,
             "free-only": True,
             "input-required-image": True,
@@ -323,12 +326,14 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertFalse(app.query_one("#hide-free", Checkbox).value)
             self.assertTrue(app.query_one("#free-only", Checkbox).value)
+            self.assertTrue(app.query_one("#require-benchmark", Checkbox).value)
             self.assertTrue(app.query_one("#input-required-image", Checkbox).value)
             self.assertFalse(app.query_one("#input-excluded-image", Checkbox).value)
 
             app.action_clear_filters()
             await pilot.pause()
             self.assertFalse(app.query_one("#hide-batch", Checkbox).value)
+            self.assertFalse(app.query_one("#require-benchmark", Checkbox).value)
             self.assertTrue(app.query_one("#batch-only", Checkbox).value)
             self.assertTrue(app.query_one("#output-required-text", Checkbox).value)
             self.assertFalse(app.query_one("#output-excluded-text", Checkbox).value)
@@ -475,7 +480,9 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_modality_and_intelligence_filters(self) -> None:
         rows = [
-            record("acme/text", intelligence=50, output_modalities=["text"]),
+            record(
+                "acme/text", intelligence=50, coding=None, agentic=None, output_modalities=["text"]
+            ),
             record("acme/image", intelligence=60, output_modalities=["text", "image"]),
             record("acme/no-intel", intelligence=None, output_modalities=["text", "image"]),
         ]
@@ -486,7 +493,7 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
             table = app.query_one("#model-table", DataTable)
             self.assertEqual(table.row_count, 2)
             self.assertTrue(app.query_one("#require-intelligence", Checkbox).value)
-            self.assertTrue(app.query_one("#require-benchmark", Checkbox).value)
+            self.assertFalse(app.query_one("#require-benchmark", Checkbox).value)
             output_required = app.query_one("#output-required-image", Checkbox)
             output_excluded = app.query_one("#output-excluded-image", Checkbox)
             output_required.value = True
@@ -644,6 +651,9 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
             for row_id in ("acme/free-a", "acme/free-b"):
                 for column in ("input-price", "output-price", "blended-price"):
                     self.assertNotIn("yellow", str(table.get_cell(row_id, column).style))
+                efficiency = table.get_cell(row_id, "cost-efficiency")
+                self.assertEqual(efficiency.plain, "—")
+                self.assertFalse(efficiency.style)
 
     async def test_displayed_extrema_ties_are_highlighted_consistently(self) -> None:
         rows = [
@@ -825,6 +835,282 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
             app.action_clear_focus()
             self.assertEqual(app.query_one("#openrouter-link", Static).render().plain, "")
 
+    async def test_hover_updates_model_link_without_table_focus(self) -> None:
+        rows = [record("acme/first"), record("acme/second")]
+        app = RouterViewApp()
+        app.store = FakeUiStore(rows)  # type: ignore[assignment]
+        async with app.run_test(size=(180, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            table = app.query_one("#model-table", DataTable)
+            self.assertEqual(table.cursor_coordinate.row, 0)
+            self.assertFalse(table.has_focus)
+            await pilot.hover("#model-table", offset=(8, 3))
+            await self.wait_for(
+                pilot,
+                lambda: app.selected_model_id == "acme/second",
+                "Hover did not select a model while the table was unfocused",
+            )
+            self.assertFalse(table.has_focus)
+            self.assertEqual(
+                app.query_one("#openrouter-link", Static).render().plain,
+                f"https://openrouter.ai/{app.selected_model_id}",
+            )
+            await pilot.hover("#model-table", offset=(8, 1))
+            await self.wait_for(
+                pilot, lambda: app.selected_model_id is None, "Header hover retained a model URL"
+            )
+            await pilot.hover("#model-table", offset=(8, 3))
+            await pilot.hover("#model-table", offset=(8, 8))
+            await self.wait_for(
+                pilot, lambda: app.selected_model_id is None, "Empty table space retained a URL"
+            )
+            await pilot.hover("#model-table", offset=(8, 3))
+            await pilot.hover("#search")
+            await self.wait_for(
+                pilot, lambda: app.selected_model_id is None, "Leaving the table retained a URL"
+            )
+
+    async def test_model_link_clears_when_table_blurs(self) -> None:
+        app = RouterViewApp()
+        app.store = FakeUiStore([record("acme/first")])  # type: ignore[assignment]
+        async with app.run_test(size=(180, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.click("#model-table", offset=(5, 2))
+            link = app.query_one("#openrouter-link", Static)
+            await self.wait_for(
+                pilot,
+                lambda: link.render().plain == "https://openrouter.ai/acme/first",
+                "Model link was not set",
+            )
+            app.query_one("#search", Input).focus()
+            await self.wait_for(pilot, lambda: not link.render().plain, "Model link was stale")
+            await pilot.press("shift+tab")
+            self.assertEqual(link.render().plain, "")
+
+    async def test_cursor_selection_survives_refresh_and_tracks_keyboard_focus(self) -> None:
+        app = RouterViewApp()
+        app.store = FakeUiStore([record("acme/first"), record("acme/second")])  # type: ignore[assignment]
+        async with app.run_test(size=(180, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            table = app.query_one("#model-table", DataTable)
+            link = app.query_one("#openrouter-link", Static)
+            await pilot.click("#model-table", offset=(5, 2))
+            await pilot.press("down")
+            self.assertEqual(app.selected_model_id, "acme/second")
+
+            app.sort_field = "name"
+            app.sort_descending = True
+            app.refresh_table()
+            await self.wait_for(
+                pilot,
+                lambda: table.cursor_row == 0 and app.selected_model_id == "acme/second",
+                "Refresh did not restore the selected model by ID",
+            )
+            await pilot.hover("#search")
+            self.assertEqual(link.render().plain, "https://openrouter.ai/acme/second")
+            await pilot.press("/")
+            self.assertEqual(link.render().plain, "")
+            table.focus()
+            await self.wait_for(
+                pilot,
+                lambda: app.selected_model_id == "acme/second",
+                "Refocusing an unchanged cursor did not restore the model URL",
+            )
+
+            search = app.query_one("#search", Input)
+            with search.prevent(Input.Changed):
+                search.value = "first"
+            app.refresh_table()
+            await self.wait_for(
+                pilot,
+                lambda: app.selected_model_id == "acme/first",
+                "Removing the selected row did not select the remaining row",
+            )
+            with search.prevent(Input.Changed):
+                search.value = "no-match"
+            app.refresh_table()
+            await pilot.pause(0.05)
+            self.assertEqual(table.row_count, 0)
+            self.assertIsNone(app.selected_model_id)
+            self.assertEqual(link.render().plain, "")
+
+    async def test_file_modality_filter_is_applied(self) -> None:
+        rows = [
+            record("acme/file", input_modalities=["text", "file"]),
+            record("acme/text", input_modalities=["text"]),
+        ]
+        app = RouterViewApp()
+        store = FakeUiStore(rows)
+        app.store = store  # type: ignore[assignment]
+        async with app.run_test(size=(180, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            table = app.query_one("#model-table", DataTable)
+            required = app.query_one("#input-required-file", Checkbox)
+            filters = app.query_one("#filters")
+            self.assertTrue(filters.show_horizontal_scrollbar)
+            video = app.query_one("#input-required-video", Checkbox)
+            video.focus()
+            await self.wait_for(
+                pilot,
+                lambda: (
+                    video.has_focus
+                    and filters.scrollable_content_region.contains_region(video.region)
+                ),
+                "Video filter was not revealed before tabbing to File",
+            )
+            await pilot.press("tab")
+            await self.wait_for(
+                pilot,
+                lambda: (
+                    required.has_focus
+                    and filters.scrollable_content_region.contains_region(required.region)
+                ),
+                "Tab did not bring the File filter fully into view",
+            )
+            await pilot.press("space")
+            await self.wait_for(
+                pilot, lambda: table.row_count == 1, "File modality filter was not applied"
+            )
+            self.assertEqual(table.get_row_at(0)[1], "file")
+            await pilot.click("#input-excluded-file")
+            await self.wait_for(
+                pilot,
+                lambda: not required.value and table.get_row_at(0)[1] == "text",
+                "Excluding File did not clear its requirement",
+            )
+            await self.wait_for(
+                pilot,
+                lambda: bool(store.saved_states) and store.saved_states[-1]["input-excluded-file"],
+                "File filter was not persisted",
+            )
+            state = store.saved_states[-1]
+
+        restored = RouterViewApp()
+        restored.store = FakeUiStore(rows, state=state)  # type: ignore[assignment]
+        async with restored.run_test(size=(180, 50)) as pilot:
+            await restored.workers.wait_for_complete()
+            restored.refresh_table()
+            self.assertTrue(restored.query_one("#input-excluded-file", Checkbox).value)
+            self.assertFalse(restored.query_one("#input-required-file", Checkbox).value)
+            self.assertEqual(restored.query_one(DataTable).get_row_at(0)[1], "text")
+
+    async def test_only_table_scrollbar_uses_space_when_needed(self) -> None:
+        app = RouterViewApp(store=FakeUiStore())
+        async with app.run_test(size=(320, 50)) as pilot:
+            await app.workers.wait_for_complete()
+            filters = app.query_one("#filters")
+            table = app.query_one(DataTable)
+            for width in (320, 180, 320):
+                await pilot.resize_terminal(width, 50)
+                await self.wait_for(
+                    pilot,
+                    lambda narrow=width == 180: (
+                        filters.region.height == 5 and table.show_horizontal_scrollbar == narrow
+                    ),
+                    "The shared table scrollbar did not adapt to terminal width",
+                )
+                self.assertEqual(filters.scrollbar_size_horizontal, 0)
+                self.assertEqual(table.region.y, filters.region.bottom)
+                content_bottom = app.query_one("#column-filters").region.bottom
+                self.assertEqual(table.region.y, content_bottom)
+
+            # At this width the data fits, but the wider filter controls do not.
+            await pilot.resize_terminal(250, 50)
+            app.action_toggle_filters()
+            await self.wait_for(
+                pilot,
+                lambda: not filters.display and not table.show_horizontal_scrollbar,
+                "Hidden filters left unnecessary horizontal scrolling in the table",
+            )
+            app.action_toggle_filters()
+            await self.wait_for(
+                pilot,
+                lambda: (
+                    filters.display
+                    and filters.show_horizontal_scrollbar
+                    and table.show_horizontal_scrollbar
+                ),
+                "Showing the filters did not restore the shared scrolling range",
+            )
+
+    async def test_filter_and_table_horizontal_scrolling_stay_aligned(self) -> None:
+        rows = [record(f"acme/model-{i}") for i in range(60)]
+        app = RouterViewApp(store=FakeUiStore(rows))
+        async with app.run_test(size=(180, 30)) as pilot:
+            await app.workers.wait_for_complete()
+            filters = app.query_one("#filters")
+            table = app.query_one(DataTable)
+            await self.wait_for(
+                pilot,
+                lambda: (
+                    table.show_vertical_scrollbar and filters.max_scroll_x == table.max_scroll_x
+                ),
+                "Filter and table scroll ranges differ",
+            )
+
+            def assert_alignment() -> None:
+                self.assertEqual(filters.scroll_offset.x, table.scroll_offset.x)
+                for index, control in enumerate(app.query(".column-field, .filter-gap")):
+                    self.assertEqual(
+                        control.region.x,
+                        table.content_region.x
+                        + table._get_column_region(index).x
+                        - table.scroll_offset.x,
+                    )
+                self.assertEqual(
+                    app.query_one("#modality-filters").region.x,
+                    table.content_region.x
+                    + table._get_column_region(16).x
+                    + 1
+                    - table.scroll_offset.x,
+                )
+
+            for source, x in ((filters, filters.max_scroll_x), (table, 30), (filters, 0)):
+                source.scroll_to(x=x, animate=False)
+                await self.wait_for(
+                    pilot,
+                    lambda expected=x: (
+                        filters.scroll_offset.x == expected and table.scroll_offset.x == expected
+                    ),
+                    "Scrolling did not synchronize the filters and table",
+                )
+                await pilot.pause(0.05)
+                assert_alignment()
+
+            # Changing the row count removes the vertical scrollbar and changes
+            # the viewport widths; the shared horizontal range must adapt.
+            search = app.query_one("#search", Input)
+            with search.prevent(Input.Changed):
+                search.value = "model-59"
+            app.refresh_table()
+            await self.wait_for(
+                pilot,
+                lambda: (
+                    not table.show_vertical_scrollbar and filters.max_scroll_x == table.max_scroll_x
+                ),
+                "Scroll ranges diverged when the vertical scrollbar disappeared",
+            )
+            filters.scroll_to(x=filters.max_scroll_x, animate=False)
+            await pilot.pause(0.05)
+            assert_alignment()
+            app.action_focus_search()
+            await self.wait_for(
+                pilot,
+                lambda: filters.scrollable_content_region.contains_region(search.region),
+                "Search shortcut did not reveal its control after scrolling right",
+            )
+            await pilot.pause(0.05)
+            assert_alignment()
+
+            await pilot.resize_terminal(320, 50)
+            await self.wait_for(
+                pilot,
+                lambda: filters.scroll_x == table.scroll_x == 0,
+                "Widening the terminal did not reset the horizontal offset",
+            )
+            await pilot.pause(0.05)
+            assert_alignment()
+
     async def test_hover_is_enabled_before_table_focus(self) -> None:
         app = RouterViewApp()
         app.store = FakeUiStore()  # type: ignore[assignment]
@@ -833,10 +1119,31 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
             table = app.query_one("#model-table", DataTable)
             self.assertTrue(table.show_cursor)
             self.assertFalse(table.has_focus)
+            self.assertEqual(table.cursor_row, 0)
+            self.assertEqual(app.query_one("#openrouter-link", Static).render().plain, "")
+            x = table.content_region.x + 2
+            y = table.content_region.y + 1
+            hover_background = table.get_component_rich_style("datatable--hover").bgcolor
             await pilot.hover("#model-table", offset=(8, 2))
             await self.wait_for(
-                pilot, lambda: table._show_hover_cursor, "Hover cursor was not shown"
+                pilot,
+                lambda: app.screen.get_style_at(x, y).bgcolor == hover_background,
+                "The row-zero cursor masked the hover highlight",
             )
+            self.assertEqual(app.selected_model_id, "acme/strong")
+            await pilot.click("#model-table", offset=(8, 2))
+            await pilot.press("escape")
+            await self.wait_for(
+                pilot, lambda: app.selected_model_id is None, "Escape did not deselect the model"
+            )
+            self.assertNotEqual(app.screen.get_style_at(x, y).bgcolor, hover_background)
+            await pilot.hover("#model-table", offset=(9, 2))
+            await self.wait_for(
+                pilot,
+                lambda: app.screen.get_style_at(x, y).bgcolor == hover_background,
+                "The previous cursor masked the hover highlight after deselecting",
+            )
+            self.assertEqual(app.selected_model_id, "acme/strong")
 
     async def test_compact_layout_alignment_and_sort_header_widths(self) -> None:
         app = RouterViewApp()
@@ -951,7 +1258,8 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
                 app.query_one("#column-filters").region.y,
                 modalities.region.y + 2,
             )
-            self.assertEqual(app.query_one("#filters").region.height, 5)
+            filters = app.query_one("#filters")
+            self.assertEqual(filters.region.height, 5)
             self.assertGreaterEqual(app.query_one("#refresh-button").region.width, 9)
             self.assertGreaterEqual(app.query_one("#clear-button").region.width, 7)
             self.assertGreaterEqual(app.query_one("#save-button").region.width, 7)
@@ -1035,6 +1343,7 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
                 app.query_one("#require-benchmark", Checkbox).label.plain,
                 "Coding/Agentic",
             )
+            self.assertFalse(app.query_one("#require-benchmark", Checkbox).value)
             self.assertEqual(
                 app.query_one("#free-options .option-group-title").render().plain,
                 "Free Models",

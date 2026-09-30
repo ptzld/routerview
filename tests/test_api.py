@@ -118,6 +118,18 @@ class PublicApiTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 get_efficient_model(value)
 
+    def test_efficiency_selector_skips_free_models(self) -> None:
+        free = Model.from_api(
+            record(
+                "acme/free", name="Acme: Free (free)", intelligence=100, prompt="0", completion="0"
+            )
+        )
+        with patch("routerview.api._load_models", return_value=[free, *self.models]):
+            self.assertEqual(get_efficient_model(), "acme/efficient")
+        with patch("routerview.api._load_models", return_value=[free]):
+            with self.assertRaises(LookupError):
+                get_efficient_model()
+
     def test_selectors_ignore_non_finite_scores(self) -> None:
         invalid = Model.from_api(record("acme/invalid", intelligence="NaN"))
         valid = Model.from_api(record("acme/valid", intelligence=10))
