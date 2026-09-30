@@ -983,15 +983,28 @@ class RouterViewAppTests(unittest.IsolatedAsyncioTestCase):
                 lambda: bool(store.saved_states) and store.saved_states[-1]["input-excluded-file"],
                 "File filter was not persisted",
             )
-            state = store.saved_states[-1]
+            if app._state_timer is not None:
+                app._state_timer.stop()
+                app._state_timer = None
+            app.save_state()
+            await app.workers.wait_for_complete()
+            state = dict(store.saved_states[-1])
+            self.assertTrue(state["input-excluded-file"])
+            self.assertFalse(state["input-required-file"])
 
         restored = RouterViewApp()
         restored.store = FakeUiStore(rows, state=state)  # type: ignore[assignment]
         async with restored.run_test(size=(180, 50)) as pilot:
             await restored.workers.wait_for_complete()
             restored.refresh_table()
-            self.assertTrue(restored.query_one("#input-excluded-file", Checkbox).value)
-            self.assertFalse(restored.query_one("#input-required-file", Checkbox).value)
+            await self.wait_for(
+                pilot,
+                lambda: (
+                    restored.query_one("#input-excluded-file", Checkbox).value
+                    and not restored.query_one("#input-required-file", Checkbox).value
+                ),
+                "Restored File modality settings did not match saved state",
+            )
             self.assertEqual(restored.query_one(DataTable).get_row_at(0)[1], "text")
 
     async def test_only_table_scrollbar_uses_space_when_needed(self) -> None:
